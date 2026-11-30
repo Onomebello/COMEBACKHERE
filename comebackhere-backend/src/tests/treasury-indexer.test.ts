@@ -1,5 +1,9 @@
 import { describe, it, expect, vi, beforeEach } from "vitest"
-import { processIndexerBatch, buildEventId } from "../services/treasury-indexer.js"
+import {
+  processIndexerBatch,
+  buildEventId,
+  ensureSettlementIndexes,
+} from "../services/treasury-indexer.js"
 import type { SorobanClient } from "../lib/soroban.js"
 import type { Db, Collection } from "mongodb"
 
@@ -13,6 +17,7 @@ function makeEvent(overrides: Partial<{
   eventType: string
   settlementId: number
   ledger: number
+  approvalWeight: number
 }> = {}) {
   const {
     pagingToken = "tok-1",
@@ -20,6 +25,7 @@ function makeEvent(overrides: Partial<{
     eventType = "settlement_proposed",
     settlementId = 1,
     ledger = 100,
+    approvalWeight = 2,
   } = overrides
 
   // Encode topic / value in a format that topicSymbol / valueU64 / valueAddress
@@ -32,12 +38,28 @@ function makeEvent(overrides: Partial<{
   })
   const vecVal = (...items: any[]) => ({ vec: () => items })
 
+  const value = eventType === "settlement_approved"
+    ? vecVal(
+        u64Val(settlementId),
+        { address: () => ({ toString: () => "addr-signer" }) },
+        u64Val(0),
+        u64Val(approvalWeight),
+      )
+    : eventType === "settlement_executed"
+      ? vecVal(u64Val(settlementId))
+      : vecVal(
+          u64Val(settlementId),
+          { address: () => ({ toString: () => "addr-token" }) },
+          u64Val(1000),
+          { address: () => ({ toString: () => "addr-merchant" }) },
+        )
+
   return {
     pagingToken,
     txHash,
     ledger,
     topic: [topicSym(eventType), u64Val(settlementId)],
-    value: vecVal(u64Val(settlementId), { address: () => ({ toString: () => "addr-token" }) }, u64Val(1000), { address: () => ({ toString: () => "addr-merchant" }) }),
+    value,
   }
 }
 
@@ -191,5 +213,250 @@ describe("processIndexerBatch — reorg deduplication", () => {
     //  mutated by the updateOne mock above)
     const count2 = await processIndexerBatch(client, CONTRACT_ID, db)
     expect(count2).toBe(0)
+  })
+})
+
+// ---------------------------------------------------------------------------
+// processIndexerBatch — batching under high load
+// ---------------------------------------------------------------------------
+describe("processIndexerBatch — high-load batching", () => {
+  const CONTRACT_ID = "CONTRACT_TEST"
+
+  it("processes a large batch of unique events and writes each one", async () => {
+    const events = Array.from({ length: 250 }, (_, i) =>
+      makeEvent({
+        pagingToken: `tok-${i}`,
+        txHash: `tx-${i}`,
+        eventType: "settlement_proposed",
+        settlementId: i + 1,
+        ledger: 100 + i,
+      }),
+    )
+    const db = makeDatabase(makeMockCursor())
+    const client = makeMockClient(events, 1000)
+
+    const count = await processIndexerBatch(client, CONTRACT_ID, db)
+    expect(count).toBe(250)
+    expect((db as any)._settlements.updateOne).toHaveBeenCalledTimes(250)
+  })
+
+  it("deduplicates a large batch that is mostly replayed events", async () => {
+    const alreadyProcessed = Array.from({ length: 200 }, (_, i) => `tok-${i}`)
+    const events = Array.from({ length: 250 }, (_, i) =>
+      makeEvent({
+        pagingToken: `tok-${i}`,
+        txHash: `tx-${i}`,
+        eventType: "settlement_proposed",
+        settlementId: i + 1,
+      }),
+    )
+    const db = makeDatabase(makeMockCursor({ processed_event_ids: alreadyProcessed }))
+    const client = makeMockClient(events, 1000)
+
+    const count = await processIndexerBatch(client, CONTRACT_ID, db)
+    expect(count).toBe(50)
+    expect((db as any)._settlements.updateOne).toHaveBeenCalledTimes(50)
+  })
+
+  it("handles an empty event batch without writing anything", async () => {
+    const db = makeDatabase(makeMockCursor())
+    const client = makeMockClient([], 500)
+
+    const count = await processIndexerBatch(client, CONTRACT_ID, db)
+    expect(count).toBe(0)
+    expect((db as any)._settlements.updateOne).not.toHaveBeenCalled()
+  })
+
+  it("deduplicates events that share the same paging token within a single batch", async () => {
+    const a = makeEvent({ pagingToken: "tok-dup", txHash: "tx-a", settlementId: 1 })
+    const b = makeEvent({ pagingToken: "tok-dup", txHash: "tx-b", settlementId: 2 })
+    const db = makeDatabase(makeMockCursor())
+    const client = makeMockClient([a, b])
+
+    const count = await processIndexerBatch(client, CONTRACT_ID, db)
+    expect(count).toBe(1)
+    expect((db as any)._settlements.updateOne).toHaveBeenCalledTimes(1)
+  })
+})
+
+// ---------------------------------------------------------------------------
+// processIndexerBatch — memory bounds on processed_event_ids
+// ---------------------------------------------------------------------------
+describe("processIndexerBatch — processed_event_ids memory bounds", () => {
+  const CONTRACT_ID = "CONTRACT_TEST"
+
+  it("caps processed_event_ids at 1000 entries after many batches", async () => {
+    const db = makeDatabase(makeMockCursor())
+    const client = makeMockClient([])
+
+    // Run 12 batches of 100 unique events each → 1200 processed IDs total
+    for (let batch = 0; batch < 12; batch++) {
+      const events = Array.from({ length: 100 }, (_, i) =>
+        makeEvent({
+          pagingToken: `tok-${batch}-${i}`,
+          txHash: `tx-${batch}-${i}`,
+          eventType: "settlement_proposed",
+          settlementId: batch * 100 + i + 1,
+        }),
+      )
+      ;(client.getEvents as any).mockResolvedValueOnce({ events, latestLedger: 1000 + batch })
+      await processIndexerBatch(client, CONTRACT_ID, db)
+    }
+
+    const stored: string[] = (db as any)._cursors.findOne.mock.results.length
+      ? (await (db as any)._cursors.findOne({ _id: "treasury_settlement_events" })).processed_event_ids
+      : []
+    expect(stored.length).toBeLessThanOrEqual(1000)
+    // The most recent IDs must be retained (tail of the stream)
+    expect(stored).toContain("tok-11-99")
+  })
+
+  it("keeps the cursor's last_ledger advancing across batches", async () => {
+    const db = makeDatabase(makeMockCursor())
+    const client = makeMockClient([])
+
+    for (let batch = 0; batch < 3; batch++) {
+      const events = [
+        makeEvent({
+          pagingToken: `tok-${batch}`,
+          txHash: `tx-${batch}`,
+          settlementId: batch + 1,
+          ledger: 200 + batch,
+        }),
+      ]
+      ;(client.getEvents as any).mockResolvedValueOnce({ events, latestLedger: 300 + batch })
+      await processIndexerBatch(client, CONTRACT_ID, db)
+    }
+
+    const cursor = await (db as any)._cursors.findOne({ _id: "treasury_settlement_events" })
+    expect(cursor.last_ledger).toBeGreaterThanOrEqual(200)
+  })
+})
+
+// ---------------------------------------------------------------------------
+// processIndexerBatch — error handling
+// ---------------------------------------------------------------------------
+describe("processIndexerBatch — error handling", () => {
+  const CONTRACT_ID = "CONTRACT_TEST"
+
+  it("propagates errors from the Soroban client getEvents call", async () => {
+    const db = makeDatabase(makeMockCursor())
+    const client = makeMockClient([])
+    ;(client.getEvents as any).mockRejectedValue(new Error("rpc unavailable"))
+
+    await expect(processIndexerBatch(client, CONTRACT_ID, db)).rejects.toThrow("rpc unavailable")
+    expect((db as any)._settlements.updateOne).not.toHaveBeenCalled()
+  })
+
+  it("propagates errors from the settlements write and does not record the event ID", async () => {
+    const event = makeEvent({ pagingToken: "tok-err", txHash: "tx-err", settlementId: 1 })
+    const db = makeDatabase(makeMockCursor())
+    ;(db as any)._settlements.updateOne.mockRejectedValueOnce(new Error("write failed"))
+    const client = makeMockClient([event])
+
+    await expect(processIndexerBatch(client, CONTRACT_ID, db)).rejects.toThrow("write failed")
+
+    const cursor = await (db as any)._cursors.findOne({ _id: "treasury_settlement_events" })
+    expect(cursor.processed_event_ids).not.toContain("tok-err")
+  })
+
+  it("propagates errors from the cursor lookup", async () => {
+    const db = makeDatabase(makeMockCursor())
+    ;(db as any)._cursors.findOne.mockRejectedValueOnce(new Error("cursor read failed"))
+    const client = makeMockClient([makeEvent()])
+
+    await expect(processIndexerBatch(client, CONTRACT_ID, db)).rejects.toThrow("cursor read failed")
+  })
+
+  it("recovers on the next batch after a transient failure", async () => {
+    const db = makeDatabase(makeMockCursor())
+    const client = makeMockClient([])
+
+    ;(client.getEvents as any).mockRejectedValue(new Error("transient"))
+    await expect(processIndexerBatch(client, CONTRACT_ID, db)).rejects.toThrow("transient")
+
+    const event = makeEvent({ pagingToken: "tok-recover", txHash: "tx-recover", settlementId: 42 })
+    ;(client.getEvents as any).mockResolvedValue({ events: [event], latestLedger: 900 })
+
+    const count = await processIndexerBatch(client, CONTRACT_ID, db)
+    expect(count).toBe(1)
+  })
+
+  it("skips malformed events without advancing the cursor past them", async () => {
+    const malformedEvent = makeEvent({ pagingToken: "tok-malformed" }) as any
+    malformedEvent.value = { vec: () => [{ u64: () => ({ toString: () => "1" }) }] }
+    const validEvent = makeEvent({ pagingToken: "tok-valid", settlementId: 2 })
+    const db = makeDatabase(makeMockCursor())
+    const client = makeMockClient([malformedEvent, validEvent])
+
+    expect(await processIndexerBatch(client, CONTRACT_ID, db)).toBe(1)
+
+    const cursor = await (db as any)._cursors.findOne({ _id: "treasury_settlement_events" })
+    expect(cursor.paging_token).toBeNull()
+    expect(cursor.last_ledger).toBe(0)
+    expect(cursor.processed_event_ids).toContain("tok-valid")
+    expect((db as any)._settlements.updateOne).toHaveBeenCalledTimes(1)
+  })
+
+  it("rejects settlement IDs that cannot be represented safely by the database schema", async () => {
+    const event = makeEvent({
+      pagingToken: "tok-unsafe-id",
+      settlementId: Number.MAX_SAFE_INTEGER + 1,
+    })
+    const db = makeDatabase(makeMockCursor())
+    const client = makeMockClient([event])
+
+    expect(await processIndexerBatch(client, CONTRACT_ID, db)).toBe(0)
+
+    const cursor = await (db as any)._cursors.findOne({ _id: "treasury_settlement_events" })
+    expect(cursor.paging_token).toBeNull()
+    expect((db as any)._settlements.updateOne).not.toHaveBeenCalled()
+  })
+
+  it("rejects approval weights that cannot be represented safely by the database schema", async () => {
+    const event = makeEvent({
+      pagingToken: "tok-unsafe-weight",
+      eventType: "settlement_approved",
+      approvalWeight: Number.MAX_SAFE_INTEGER + 1,
+    })
+    const db = makeDatabase(makeMockCursor())
+    const client = makeMockClient([event])
+
+    expect(await processIndexerBatch(client, CONTRACT_ID, db)).toBe(0)
+    expect((db as any)._settlements.updateOne).not.toHaveBeenCalled()
+  })
+
+  it("rejects malformed latest-ledger values instead of persisting them", async () => {
+    const db = makeDatabase(makeMockCursor())
+    const client = makeMockClient([])
+    ;(client.getEvents as any).mockResolvedValue({ events: [], latestLedger: Number.NaN })
+
+    await expect(processIndexerBatch(client, CONTRACT_ID, db)).rejects.toThrow(
+      "Treasury indexer received an invalid latest ledger",
+    )
+    expect((db as any)._cursors.updateOne).not.toHaveBeenCalled()
+  })
+
+  it("rejects event responses without an events array", async () => {
+    const db = makeDatabase(makeMockCursor())
+    const client = makeMockClient([])
+    ;(client.getEvents as any).mockResolvedValue({ latestLedger: 200 })
+
+    await expect(processIndexerBatch(client, CONTRACT_ID, db)).rejects.toThrow(
+      "Treasury indexer received an invalid events response",
+    )
+    expect((db as any)._cursors.updateOne).not.toHaveBeenCalled()
+  })
+})
+
+describe("ensureSettlementIndexes", () => {
+  it("propagates index creation failures so the indexer can retry", async () => {
+    const database = {
+      collection: vi.fn(() => ({
+        createIndex: vi.fn().mockRejectedValue(new Error("index creation failed")),
+      })),
+    } as unknown as Db
+
+    await expect(ensureSettlementIndexes(database)).rejects.toThrow("index creation failed")
   })
 })
