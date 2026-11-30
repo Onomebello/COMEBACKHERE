@@ -365,5 +365,8 @@ Before starting the stack, ensure your local `.env` (or service-specific `.env` 
 <!-- handsoff-issue-954 -->
 - #954: Version contract storage schemas and test migrations
 
-<!-- handsoff-issue-1043 -->
-- #1043: feat(merchant-portal): add comprehensive validation and error handling for merchant-portal to enhance system resilience
+<!-- handsoff-issue-1033 -->
+- #1033: feat(frontend): add copy-to-clipboard feedback tooltips across merchant API key displays
+
+<!-- handsoff-issue-1041 -->
+- #1041: security(invoice-settlement): harden authentication and input boundary checks in invoice-settlement to protect against injection and unauthorized access

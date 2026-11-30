@@ -22,6 +22,9 @@ const EVENT_LIMIT = 100
 const MAX_PROCESSED_EVENT_IDS = 1_000
 // Maximum number of settlement writes to buffer before flushing to Mongo.
 const DB_WRITE_BATCH_SIZE = 50
+// RPC retry configuration: up to 3 attempts with 500 ms base backoff (exponential).
+const RPC_MAX_ATTEMPTS = 3
+const RPC_BASE_BACKOFF_MS = 500
 
 function topicSymbol(topic: xdr.ScVal[] | undefined, index: number): string | null {
   try {
@@ -56,12 +59,28 @@ function valueU64(value: xdr.ScVal | undefined, index: number): bigint {
   }
 }
 
+function hasValueU64(value: xdr.ScVal | undefined, index: number): boolean {
+  try {
+    return value?.vec()?.[index]?.u64() != null
+  } catch {
+    return false
+  }
+}
+
 function valueAddress(value: xdr.ScVal | undefined, index: number): string {
   try {
     const vec = value?.vec()
     return vec?.[index]?.address()?.toString() ?? ""
   } catch {
     return ""
+  }
+}
+
+function hasValueAddress(value: xdr.ScVal | undefined, index: number): boolean {
+  try {
+    return Boolean(value?.vec()?.[index]?.address()?.toString())
+  } catch {
+    return false
   }
 }
 
@@ -179,6 +198,7 @@ export async function ensureSettlementIndexes(
       { errorName: err instanceof Error ? err.name : "UnknownError" },
       "Failed to ensure settlement indexes",
     )
+    throw err
   }
 }
 
@@ -364,7 +384,17 @@ export async function processIndexerBatch(
     }),
   )
 
-  const events = Array.isArray(response?.events) ? response.events : []
+  if (!response || !Array.isArray(response.events)) {
+    throw new Error("Treasury indexer received an invalid events response")
+  }
+  if (
+    response?.latestLedger !== undefined &&
+    (!Number.isSafeInteger(response.latestLedger) || response.latestLedger < 0)
+  ) {
+    throw new Error("Treasury indexer received an invalid latest ledger")
+  }
+
+  const events = response.events
   if (events.length === 0) {
     // Nothing to do; still advance the ledger cursor if the RPC reported one.
     const emptyLedger = Number(response?.latestLedger)
@@ -385,142 +415,181 @@ export async function processIndexerBatch(
   let lastPagingToken = cursor.paging_token
   const newEventIds: string[] = []
   const pendingWrites: PendingWrite[] = []
+  // Track paging tokens seen within this batch to deduplicate within-batch duplicates.
+  const seenPagingTokens = new Set<string>()
+  // Never move the cursor beyond a malformed event; later events may still be
+  // persisted and will be deduplicated if they are replayed on the next tick.
+  let cursorBlocked = false
 
-    const eventType = topicSymbol(event.topic, 0)
-    const txHash = typeof event.txHash === "string" ? event.txHash : ""
-    const pagingToken =
-      typeof event.pagingToken === "string" && event.pagingToken.length > 0
-        ? event.pagingToken
-        : undefined
+  for (const event of events) {
+    try {
+      const eventType = topicSymbol(event.topic, 0)
+      const txHash = typeof event.txHash === "string" ? event.txHash : ""
+      const pagingToken =
+        typeof event.pagingToken === "string" && event.pagingToken.length > 0
+          ? event.pagingToken
+          : undefined
 
-    if (pagingToken) {
-      if (seenPagingTokens.has(pagingToken)) {
-        logger.debug({ pagingToken }, "Skipping duplicate paging token in batch")
+      if (pagingToken) {
+        if (seenPagingTokens.has(pagingToken)) {
+          logger.debug({ pagingToken }, "Skipping duplicate paging token in batch")
+          continue
+        }
+        seenPagingTokens.add(pagingToken)
+      }
+
+      if (
+        eventType !== "settlement_proposed" &&
+        eventType !== "settlement_approved" &&
+        eventType !== "settlement_executed"
+      ) {
+        if (!cursorBlocked && pagingToken) lastPagingToken = pagingToken
         continue
       }
-      seenPagingTokens.add(pagingToken)
-      lastPagingToken = pagingToken
-    }
 
-    if (
-      eventType !== "settlement_proposed" &&
-      eventType !== "settlement_approved" &&
-      eventType !== "settlement_executed"
-    ) {
-      continue
-    }
-
-    const rawSettlementId = valueU64(event.value, 0)
-    const settlementId = Number(rawSettlementId)
-    if (!Number.isFinite(settlementId) || settlementId < 0) {
-      logger.warn(
-        { eventType, txHash, pagingToken },
-        "Skipping treasury event with invalid settlement id",
-      )
-      continue
-    }
-
-    const eventId = buildEventId(pagingToken, txHash, eventType, settlementId)
-
-    // De-duplicate: skip events we have already applied (reorg / replay protection)
-    if (processedIds.has(eventId)) {
-      logger.debug({ eventId }, "Skipping duplicate treasury event")
-      continue
-    }
-
-    if (eventType === "settlement_proposed") {
-      const token = valueAddress(event.value, 1)
-      const amount = valueU64(event.value, 2)
-      const merchant = valueAddress(event.value, 3)
-      pendingWrites.push(() =>
-        processSettlementProposed(settlements, settlementId, token, amount, merchant, txHash),
-      )
-
-      // Dispatch signed webhook for settlement_proposed
-      const webhookUrl = process.env.WEBHOOK_URL
-      if (webhookUrl) {
-        dispatchWebhook(webhookUrl, {
-          event: "settlement_proposed",
-          settlement_id: settlementId,
-          merchant_address: merchant,
-          amount: amount.toString(),
-          token,
-          tx_hash: txHash,
-        }, undefined, fetch, { eventId }).catch((err: unknown) => {
-          logger.error({ errorName: err instanceof Error ? err.name : "UnknownError", eventType: "settlement_proposed" }, "Treasury webhook dispatch failed")
-        })
+      const requiredU64Indexes =
+        eventType === "settlement_proposed" ? [0, 2] :
+          eventType === "settlement_approved" ? [0, 3] : [0]
+      const requiredAddressIndexes =
+        eventType === "settlement_proposed" ? [1, 3] :
+          eventType === "settlement_approved" ? [1] : []
+      const requiredValuesPresent =
+        requiredU64Indexes.every((index) => hasValueU64(event.value, index)) &&
+        requiredAddressIndexes.every((index) => hasValueAddress(event.value, index))
+      if (!requiredValuesPresent) {
+        cursorBlocked = true
+        logger.warn(
+          { eventType, txHash, pagingToken },
+          "Skipping treasury event with malformed payload",
+        )
+        continue
       }
-    } else if (eventType === "settlement_approved") {
-      const signer = valueAddress(event.value, 1)
-      const newWeight = valueU64(event.value, 3)
-      pendingWrites.push(() =>
-        processSettlementApproved(settlements, settlementId, signer, newWeight),
-      )
 
-      // Dispatch signed webhook for settlement_approved
-      const webhookUrl = process.env.WEBHOOK_URL
-      if (webhookUrl) {
-        dispatchWebhook(webhookUrl, {
-          event: "settlement_approved",
-          settlement_id: settlementId,
-          signer,
-          approval_weight: newWeight.toString(),
-          tx_hash: txHash,
-        }, undefined, fetch, { eventId }).catch((err: unknown) => {
-          logger.error({ errorName: err instanceof Error ? err.name : "UnknownError", eventType: "settlement_approved" }, "Treasury webhook dispatch failed")
-        })
+      const rawSettlementId = valueU64(event.value, 0)
+      const settlementId = Number(rawSettlementId)
+      if (!Number.isSafeInteger(settlementId) || settlementId < 0) {
+        cursorBlocked = true
+        logger.warn(
+          { eventType, txHash, pagingToken },
+          "Skipping treasury event with invalid settlement id",
+        )
+        continue
       }
-    } else if (eventType === "settlement_executed") {
-      pendingWrites.push(() =>
-        processSettlementExecuted(settlements, settlementId, txHash),
-      )
 
-      // Treasury balances changed on-chain; drop the cached copy so the next
-      // GET /api/treasury/balances reads fresh data instead of waiting for TTL.
-      invalidateBalanceCache(`settlement_executed id=${settlementId} tx=${txHash}`)
+      const eventId = buildEventId(pagingToken, txHash, eventType, settlementId)
 
-      // Dispatch signed webhook for settlement_executed.
-      // IMPORTANT: read the status from the DB record we just wrote so the
-      // webhook always reflects the current, authoritative status ("Executed")
-      // and never carries a stale in-memory value from before the DB update.
-      const webhookUrl = process.env.WEBHOOK_URL
-      if (webhookUrl) {
-        // Defer the read until after the write is flushed so the webhook always
-        // reflects the authoritative post-write state.
-        pendingWrites.push(async () => {
-          const updatedRecord = await settlements.findOne({ id: settlementId })
+      // De-duplicate: skip events we have already applied (reorg / replay protection)
+      if (processedIds.has(eventId)) {
+        logger.debug({ eventId }, "Skipping duplicate treasury event")
+        if (!cursorBlocked && pagingToken) lastPagingToken = pagingToken
+        continue
+      }
+
+      if (
+        eventType === "settlement_approved" &&
+        valueU64(event.value, 3) > BigInt(Number.MAX_SAFE_INTEGER)
+      ) {
+        cursorBlocked = true
+        logger.warn(
+          { eventType, txHash, pagingToken },
+          "Skipping treasury event with invalid approval weight",
+        )
+        continue
+      }
+
+      if (eventType === "settlement_proposed") {
+        const token = valueAddress(event.value, 1)
+        const amount = valueU64(event.value, 2)
+        const merchant = valueAddress(event.value, 3)
+        pendingWrites.push(() =>
+          processSettlementProposed(settlements, settlementId, token, amount, merchant, txHash),
+        )
+
+        // Dispatch signed webhook for settlement_proposed
+        const webhookUrl = process.env.WEBHOOK_URL
+        if (webhookUrl) {
           dispatchWebhook(webhookUrl, {
-            event: "settlement_executed",
+            event: "settlement_proposed",
             settlement_id: settlementId,
-            status: updatedRecord?.status ?? "Executed",
-            merchant_address: updatedRecord?.merchant_address ?? "",
-            amount: updatedRecord?.amount ?? "0",
-            token: updatedRecord?.token ?? "",
+            merchant_address: merchant,
+            amount: amount.toString(),
+            token,
             tx_hash: txHash,
           }, undefined, fetch, { eventId }).catch((err: unknown) => {
-            logger.error({ errorName: err instanceof Error ? err.name : "UnknownError", eventType: "settlement_executed" }, "Treasury webhook dispatch failed")
+            logger.error({ errorName: err instanceof Error ? err.name : "UnknownError", eventType: "settlement_proposed" }, "Treasury webhook dispatch failed")
           })
-        })
+        }
+      } else if (eventType === "settlement_approved") {
+        const signer = valueAddress(event.value, 1)
+        const newWeight = valueU64(event.value, 3)
+        pendingWrites.push(() =>
+          processSettlementApproved(settlements, settlementId, signer, newWeight),
+        )
+
+        // Dispatch signed webhook for settlement_approved
+        const webhookUrl = process.env.WEBHOOK_URL
+        if (webhookUrl) {
+          dispatchWebhook(webhookUrl, {
+            event: "settlement_approved",
+            settlement_id: settlementId,
+            signer,
+            approval_weight: newWeight.toString(),
+            tx_hash: txHash,
+          }, undefined, fetch, { eventId }).catch((err: unknown) => {
+            logger.error({ errorName: err instanceof Error ? err.name : "UnknownError", eventType: "settlement_approved" }, "Treasury webhook dispatch failed")
+          })
+        }
+      } else if (eventType === "settlement_executed") {
+        pendingWrites.push(() =>
+          processSettlementExecuted(settlements, settlementId, txHash),
+        )
+
+        // Treasury balances changed on-chain; drop the cached copy so the next
+        // GET /api/treasury/balances reads fresh data instead of waiting for TTL.
+        invalidateBalanceCache(`settlement_executed id=${settlementId} tx=${txHash}`)
+
+        // Dispatch signed webhook for settlement_executed.
+        // IMPORTANT: read the status from the DB record we just wrote so the
+        // webhook always reflects the current, authoritative status ("Executed")
+        // and never carries a stale in-memory value from before the DB update.
+        const webhookUrl = process.env.WEBHOOK_URL
+        if (webhookUrl) {
+          // Defer the read until after the write is flushed so the webhook always
+          // reflects the authoritative post-write state.
+          pendingWrites.push(async () => {
+            const updatedRecord = await settlements.findOne({ id: settlementId })
+            dispatchWebhook(webhookUrl, {
+              event: "settlement_executed",
+              settlement_id: settlementId,
+              status: updatedRecord?.status ?? "Executed",
+              merchant_address: updatedRecord?.merchant_address ?? "",
+              amount: updatedRecord?.amount ?? "0",
+              token: updatedRecord?.token ?? "",
+              tx_hash: txHash,
+            }, undefined, fetch, { eventId }).catch((err: unknown) => {
+              logger.error({ errorName: err instanceof Error ? err.name : "UnknownError", eventType: "settlement_executed" }, "Treasury webhook dispatch failed")
+            })
+          })
+        }
       }
+
+      processedIds.add(eventId)
+      newEventIds.push(eventId)
+      processed++
+      if (!cursorBlocked && pagingToken) lastPagingToken = pagingToken
     } catch (err) {
       // A single malformed event must not abort the whole batch. Log and move
       // on; the cursor is not advanced past this event's paging token so it
       // will be retried on the next tick.
+      cursorBlocked = true
       logger.error(
         {
           errorName: err instanceof Error ? err.name : "UnknownError",
-          eventType,
-          settlementId,
-          eventId,
         },
         "Treasury indexer failed to process event",
       )
       continue
     }
-
-    processedIds.add(eventId)
-    newEventIds.push(eventId)
-    processed++
   }
 
   // Flush all buffered writes in bounded chunks before advancing the cursor so
@@ -529,7 +598,10 @@ export async function processIndexerBatch(
     await flushWrites(pendingWrites)
   }
 
-  const lastLedger = response.latestLedger ?? cursor.last_ledger
+  const lastLedger = cursorBlocked
+    ? cursor.last_ledger
+    : Math.max(response.latestLedger ?? cursor.last_ledger, cursor.last_ledger)
+  if (cursorBlocked) lastPagingToken = cursor.paging_token
   await saveCursor(database, lastPagingToken, lastLedger, newEventIds)
   indexerLedgerLag.set(
     { indexer: "treasury" },
@@ -565,6 +637,11 @@ export function startTreasuryIndexer(): void {
   let inFlight = false
 
   const tick = async () => {
+    if (inFlight) {
+      logger.debug("Skipping treasury indexer tick; previous tick is still running")
+      return
+    }
+    inFlight = true
     const startedAt = Date.now()
     try {
       const database = await connectMongo()
@@ -576,7 +653,7 @@ export function startTreasuryIndexer(): void {
     } catch (err) {
       logger.error({ errorName: err instanceof Error ? err.name : "UnknownError" }, "Treasury indexer failed")
     } finally {
-      indexerLedgerLag.set({ indexer: "treasury" }, indexerLedgerLag.get({ indexer: "treasury" }) ?? 0)
+      inFlight = false
       logger.debug({ durationMs: Date.now() - startedAt }, "Treasury indexer tick completed")
     }
   }
